@@ -562,7 +562,7 @@ A leave-one-module-out ablation study was performed to assess how each module af
 | Without Usable Region (-U) | 0.7692 | -0.0024 | 7.62 × 10⁻⁶ |
 <br>
 <div align="center">
-  <img src="https://github.com/genome-miner/memvax-py/blob/main/validation/output/ablation_analysis.png" alt="Docking" width="700">
+  <img src="https://github.com/genome-miner/memvax-py/blob/main/validation/output/ablation_analysis.png" alt="Ablation Analysis" width="700">
 </div>
 
 ### Interpretation
