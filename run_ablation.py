@@ -1,10 +1,7 @@
 # ========= Import Libraries ===========
-import os
 from pathlib import Path
 import pandas as pd
-import numpy as np
 import matplotlib.pyplot as plt
-import seaborn as sns
 from sklearn.metrics import roc_auc_score
 from scipy.stats import mannwhitneyu
 
@@ -15,7 +12,9 @@ output_summary_csv = current_dir / "validation" / "output" / "ablation_results_s
 output_plot = current_dir / "validation" / "output" / "ablation_analysis.png"
 
 # ======== Default Weights for MemVax-Py Modules ==========
-# Mod1: Antigenicity (30%), Mod2: Topology (25%), Mod3: HostSim (15%), Mod4: Conservation (20%), Mod5: UsableRegion (10%)
+# Must match calculate_acs() in memvax_core.py (checked below against the ACS column)
+# Mod1: Antigenicity (30%), Mod2: Topology (25%), Mod3: HostSim (15%),
+# Mod4: Conservation (20%), Mod5: UsableRegion (10%)
 DEFAULT_WEIGHTS = {
     'Mod1_Antigenicity': 0.30,
     'Mod2_Topology': 0.25,
@@ -30,8 +29,7 @@ def renormalize_weights(omitted_module, weights):
     """
     remaining_weights = {k: v for k, v in weights.items() if k != omitted_module}
     total_remaining = sum(remaining_weights.values())
-    renormalized = {k: v / total_remaining for k, v in remaining_weights.items()}
-    return renormalized
+    return {k: v / total_remaining for k, v in remaining_weights.items()}
 
 def calculate_ablated_acs(df, active_weights):
     """
@@ -47,16 +45,36 @@ def run_ablation_study():
     print("==================================================")
     print("     MEMVAX-PY ABLATION ANALYSIS EXECUTION       ")
     print("==================================================")
-    
+
     if not results_csv.exists():
         raise FileNotFoundError(f"Could not find input CSV at {results_csv}. Run validation first.")
 
     df = pd.read_csv(results_csv)
-    print(f"Loaded validation dataset: {len(df)} total proteins ({sum(df['Label']==1)} Positives, {sum(df['Label']==0)} Controls)\n")
+
+    # Fail early and clearly if the results file is incomplete
+    needed = ['Label', 'ACS'] + list(DEFAULT_WEIGHTS.keys())
+    missing_cols = [c for c in needed if c not in df.columns]
+    if missing_cols:
+        raise KeyError(f"Missing columns in results CSV: {missing_cols}")
+    if df[needed].isna().any().any():
+        raise ValueError("Results CSV has empty score values. Fix the failed proteins first.")
+
+    n_pos = int((df['Label'] == 1).sum())
+    n_neg = int((df['Label'] == 0).sum())
+    print(f"Loaded validation dataset: {len(df)} total proteins ({n_pos} Positives, {n_neg} Controls)\n")
 
     # Compute baseline full model AUC dynamically
     baseline_acs = calculate_ablated_acs(df, DEFAULT_WEIGHTS)
     baseline_auc = roc_auc_score(df['Label'], baseline_acs)
+
+    # Integrity check: rebuilt full-model ACS must match the ACS column
+    max_gap = (baseline_acs - df['ACS']).abs().max()
+    if max_gap > 0.01:
+        raise ValueError(
+            f"Weights here do not reproduce the ACS column (max gap {max_gap:.4f}). "
+            "Check DEFAULT_WEIGHTS against calculate_acs() in memvax_core.py."
+        )
+    print(f"Integrity check passed: rebuilt ACS matches the ACS column (max gap {max_gap:.4f})\n")
 
     # Define ablation scenarios
     scenarios = {
@@ -80,8 +98,8 @@ def run_ablation_study():
 
         # Compute ACS for this scenario
         acs_scores = calculate_ablated_acs(df, active_weights)
-        
-        # Calculate ROC-AUC & Mann-Whitney U test
+
+        # Calculate ROC-AUC & one-sided Mann-Whitney U test (positives > controls)
         auc = roc_auc_score(df['Label'], acs_scores)
         pos_scores = acs_scores[df['Label'] == 1]
         neg_scores = acs_scores[df['Label'] == 0]
@@ -98,43 +116,44 @@ def run_ablation_study():
             'Controls Mean ACS': round(neg_scores.mean(), 2),
             'ROC-AUC': round(auc, 4),
             'Delta AUC': round(delta_auc, 4),
-            'p-value': f"{pval:.2e}" if pval < 0.001 else f"{pval:.4f}"
+            'p-value (one-sided)': f"{pval:.2e}" if pval < 0.001 else f"{pval:.4f}"
         })
 
-    # Convert to DataFrame
+    # Convert to DataFrame and save
     summary_df = pd.DataFrame(ablation_summary)
-    
-    # Save results
     summary_df.to_csv(output_summary_csv, index=False)
     print("Ablation Results Summary:")
     print("--------------------------------------------------")
-    print(summary_df[['Model Condition', 'ROC-AUC', 'Delta AUC', 'p-value']].to_string(index=False))
+    print(summary_df[['Model Condition', 'ROC-AUC', 'Delta AUC', 'p-value (one-sided)']].to_string(index=False))
     print("--------------------------------------------------")
 
     # Generate Visualization
-    plt.figure(figsize=(10, 6))
-    colors = ['#2b5c8f' if x == 'Full Model (A+T+H+C+U)' else '#d95f02' if 'Antigenicity' in x else '#7570b3' for x in summary_df['Model Condition']]
-    
-    bars = plt.barh(summary_df['Model Condition'], summary_df['ROC-AUC'], color=colors, edgecolor='black', alpha=0.85)
-    plt.axvline(x=baseline_auc, color='black', linestyle='--', linewidth=1.5, label=f'Full Model Baseline ({baseline_auc:.3f})')
-    plt.axvline(x=0.5000, color='gray', linestyle=':', linewidth=1.0, label='Random Chance (0.500)')
-    
-    plt.xlim(0.40, 0.90)
-    plt.xlabel('ROC-AUC Score', fontsize=12, fontweight='bold')
-    plt.ylabel('Ablation Condition', fontsize=12, fontweight='bold')
-    plt.title('MemVax-Py Leave-One-Module-Out Ablation Study', fontsize=14, fontweight='bold', pad=15)
-    
+    fig, ax = plt.subplots(figsize=(10, 6))
+    colors = ['#2b5c8f' if x == 'Full Model (A+T+H+C+U)' else '#d95f02' if 'Antigenicity' in x else '#7570b3'
+              for x in summary_df['Model Condition']]
+
+    bars = ax.barh(summary_df['Model Condition'], summary_df['ROC-AUC'], color=colors,
+                   edgecolor='black', alpha=0.85, zorder=2)
+    ax.axvline(x=baseline_auc, color='black', linestyle='--', linewidth=1.5, zorder=1,
+               label=f'Full Model Baseline ({baseline_auc:.4f})')
+
+    ax.set_xlim(0.50, 0.92)
+    ax.set_xlabel('ROC-AUC (bars start at 0.50 = random chance)', fontsize=12, fontweight='bold')
+    ax.set_ylabel('Ablation Condition', fontsize=12, fontweight='bold')
+    ax.set_title('MemVax-Py Leave-One-Module-Out Ablation Study', fontsize=14, fontweight='bold', pad=15)
+
     for bar in bars:
         width = bar.get_width()
-        plt.text(width + 0.005, bar.get_y() + bar.get_height()/2, f'{width:.4f}', 
-                 va='center', ha='left', fontsize=10, fontweight='bold')
+        ax.text(width + 0.005, bar.get_y() + bar.get_height() / 2, f'{width:.4f}',
+                va='center', ha='left', fontsize=10, fontweight='bold', zorder=5,
+                bbox=dict(facecolor='white', edgecolor='none', pad=1.5))
 
-    plt.legend(loc='lower right')
-    plt.gca().invert_yaxis()
-    plt.tight_layout()
-    plt.savefig(output_plot, dpi=300)
-    plt.close()
-
+    ax.invert_yaxis()
+    ax.legend(loc='upper center', bbox_to_anchor=(0.5, -0.12), frameon=False)
+    fig.tight_layout()
+    fig.savefig(output_plot, dpi=300, bbox_inches='tight')
+    plt.close(fig)
+    
     print(f"\n[SUCCESS] Summary CSV exported to: {output_summary_csv}")
     print(f"[SUCCESS] Ablation plot saved to: {output_plot}\n")
 

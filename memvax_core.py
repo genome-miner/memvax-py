@@ -32,6 +32,13 @@ The pipeline evaluates protein sequences across five modules:
 The final output is a ranked candidate list based on the Antigen Candidacy
 Score (ACS). The pipeline is intended for candidate prioritization and
 requires experimental validation.
+
+Version note
+------------
+v1.0.1 is a robustness release. Scoring formulas, thresholds and weights are
+identical to v1.0.0, so validation results do not change. Changes:
+input cleaning and validation, short-sequence handling, IAPred output written
+to a temporary folder, shared BLAST helper, clearer error handling.
 """
 
 from pathlib import Path
@@ -57,6 +64,12 @@ HUMAN_DATABASE = current_dir / "data" / "blast_db" / "human_refseq"
 
 # Base directory containing strain-specific proteome databases
 STRAINS_DIR = current_dir / "data" / "proteomes"
+
+# BLAST significance threshold used by Modules 3 and 4
+BLAST_EVALUE_CUTOFF = 0.001
+
+# The 20 standard amino acids (the Kyte-Doolittle table only covers these)
+STANDARD_AA = set("ACDEFGHIKLMNPQRSTVWY")
 
 # Mapping of pathogen keywords to their corresponding strain database folders
 STRAIN_MAP = {
@@ -101,6 +114,127 @@ STRAIN_MAP = {
 
 
 # =============================================================================
+# SHARED HELPERS
+# =============================================================================
+
+def clean_sequence(sequence):
+    """
+    Return a clean upper-case amino-acid string.
+
+    Removes whitespace and line breaks, converts to upper case and strips
+    trailing stop-codon symbols ('*'). Sequences that are already clean are
+    returned unchanged, so scores are not affected.
+
+    Args:
+        sequence (Seq or str): Amino acid sequence.
+
+    Returns:
+        str: Cleaned sequence.
+    """
+
+    seq_str = "".join(str(sequence).split()).upper()
+
+    return seq_str.rstrip("*")
+
+
+def check_standard_residues(seq_str):
+    """
+    Raise a clear error if the sequence cannot be analysed by the
+    hydropathy-based Module 2 (empty, or containing letters such as X, B, Z, U).
+
+    Args:
+        seq_str (str): Cleaned sequence.
+
+    Raises:
+        ValueError: If the sequence is empty or has non-standard residues.
+    """
+
+    if not seq_str:
+        raise ValueError("Sequence is empty.")
+
+    invalid = sorted(set(seq_str) - STANDARD_AA)
+
+    if invalid:
+        raise ValueError(
+            "Sequence contains residues that Module 2 cannot score: "
+            + ", ".join(invalid)
+            + ". Only the 20 standard amino acids are supported."
+        )
+
+
+def _write_temp_fasta(sequence):
+    """Write one query sequence to a temporary FASTA file and return its path."""
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".fasta", delete=False) as handle:
+        handle.write(f">query\n{sequence}\n")
+        return Path(handle.name)
+
+
+def _blast_best_hit_burden(query_path, db_name, cwd, query_length):
+    """
+    Run BLASTp for one query against one database and return the
+    similarity of the strongest significant hit.
+
+    The strongest significant HSP (highest bit score, E-value <= cutoff) is
+    used:
+
+        burden = (identities / alignment length) * min(1, alignment length / query length)
+
+    Used by Module 3 (host similarity) and Module 4 (conservation).
+
+    Args:
+        query_path (Path): FASTA file with the query protein.
+        db_name (str): BLAST database name (resolved inside cwd).
+        cwd (Path): Directory containing the database files.
+        query_length (int): Length of the query protein.
+
+    Returns:
+        float: 0.0 if there is no significant hit, otherwise a value in 0-1.
+
+    Raises:
+        subprocess.CalledProcessError: BLAST ran but failed.
+        FileNotFoundError: blastp is not installed or not on PATH.
+        ValueError: BLAST output could not be parsed.
+    """
+
+    blast_output = subprocess.run(
+        args=[
+            "blastp",
+            "-query", str(query_path),
+            "-db", db_name,
+            "-outfmt", "5"
+        ],
+        cwd=str(cwd),
+        text=True,
+        check=True,
+        capture_output=True
+    )
+
+    blast_record = NCBIXML.read(io.StringIO(blast_output.stdout))
+
+    significant_hits = []
+
+    for alignment in blast_record.alignments:
+
+        for hsp in alignment.hsps:
+
+            if hsp.expect <= BLAST_EVALUE_CUTOFF:
+                significant_hits.append((alignment, hsp))
+
+    # No hit, or no significant hit
+    if not significant_hits:
+        return 0.0
+
+    # Strongest significant HSP by bit score
+    alignment, hsp = max(significant_hits, key=lambda x: getattr(x[1], "bits", 0))
+
+    percent_identity = hsp.identities / hsp.align_length
+    query_coverage = min(1, hsp.align_length / query_length)
+
+    return percent_identity * query_coverage
+
+
+# =============================================================================
 # MODULE 1: ANTIGENICITY
 # =============================================================================
 
@@ -109,7 +243,9 @@ def antigenicity_score(fasta_file):
     Run the external IAPred tool to compute intrinsic antigenicity.
 
     IAPred is executed as a subprocess. It reads the input FASTA and writes
-    a single-row CSV containing the antigenicity score and category.
+    a single-row CSV containing the antigenicity score and category. The CSV
+    is written to a temporary folder that is deleted afterwards, so no
+    stray files are left in the project directory.
 
     Args:
         fasta_file (Path): Path to the query protein FASTA file.
@@ -117,36 +253,48 @@ def antigenicity_score(fasta_file):
     Returns:
         tuple: (score, category) where score is a float and category is a
                string (e.g., "High", "Moderate", "Low"). Returns (None, None)
-               if IAPred fails or the output file is not created.
+               if IAPred fails or the output cannot be read.
     """
+
+    fasta_file = Path(fasta_file).resolve()
 
     iapred_dir = current_dir / "IAPred"
     iapred_script = iapred_dir / "IApred.py"
-    output_csv = current_dir / f"{fasta_file.stem}.csv"
 
-    # Execute IAPred in its own working directory
-    result = subprocess.run(
-        [sys.executable, str(iapred_script), str(fasta_file), str(output_csv)],
-        cwd=str(iapred_dir),
-        capture_output=True,
-        text=True
-    )
+    with tempfile.TemporaryDirectory() as output_dir:
 
-    # Handle subprocess failure
-    if result.returncode != 0:
-        print("IAPred ERROR:")
-        print(result.stderr)
+        output_csv = Path(output_dir) / f"{fasta_file.stem}.csv"
+
+        # Execute IAPred in its own working directory
+        result = subprocess.run(
+            [sys.executable, str(iapred_script), str(fasta_file), str(output_csv)],
+            cwd=str(iapred_dir),
+            capture_output=True,
+            text=True
+        )
+
+        # Handle subprocess failure
+        if result.returncode != 0:
+            print("IAPred ERROR:")
+            print(result.stderr)
+            return None, None
+
+        # Handle missing output file
+        if not output_csv.exists():
+            print("Output file was not created")
+            return None, None
+
+        # Parse the CSV output produced by IAPred
+        try:
+            df = pd.read_csv(output_csv)
+            score = float(df["Intrinsic_Antigenicity_Score"].iloc[0])
+            category = df["Antigenicity_Category"].iloc[0]
+        except (KeyError, IndexError, ValueError) as e:
+            print("Could not read IAPred output:", e)
+            return None, None
+
+    if pd.isna(score):
         return None, None
-
-    # Handle missing output file
-    if not output_csv.exists():
-        print("Output file was not created")
-        return None, None
-
-    # Parse the CSV output produced by IAPred
-    df = pd.read_csv(output_csv)
-    score = df["Intrinsic_Antigenicity_Score"].iloc[0]
-    category = df["Antigenicity_Category"].iloc[0]
 
     return score, category
 
@@ -162,8 +310,11 @@ def antigenicity_normalization(score):
         score (float): Raw IAPred intrinsic antigenicity score.
 
     Returns:
-        float: Normalized score on the 0-25 scale.
+        float: Normalized score on the 0-25 scale, or None if score is None.
     """
+
+    if score is None:
+        return None
 
     normalized = ((score + 3) / 6) * 25
 
@@ -197,6 +348,9 @@ def get_tm_helix_positions(sequence, window_size=19, threshold=1.6, min_gap=5):
         list: Merged (start, end) residue coordinates.
 
               Coordinates are 0-based and inclusive.
+
+        None: If the sequence is shorter than the window.
+              analyze_topology() treats this as "no TM-like regions".
     """
 
     seq_str = str(sequence)
@@ -332,6 +486,15 @@ def calculate_surface_score(tmhelix_result, signalp_bool):
     The scoring favors proteins with a predicted signal peptide and
     fewer TM-like regions.
 
+        TM-like regions   Signal peptide   Raw score
+        0                 yes              100
+        1                 yes               85
+        2                 yes               70
+        3                 yes               50
+        >3                yes               35
+        0                 no                20
+        >=1               no                 5
+
     Args:
         tmhelix_result (int): Number of predicted TM-like regions.
         signalp_bool (bool): True if a signal peptide is predicted.
@@ -340,20 +503,11 @@ def calculate_surface_score(tmhelix_result, signalp_bool):
         int: Raw topology/accessibility score.
     """
 
-    if tmhelix_result == 0 and signalp_bool:
-        return 100
-    elif tmhelix_result == 1 and signalp_bool:
-        return 85
-    elif tmhelix_result == 2 and signalp_bool:
-        return 70
-    elif tmhelix_result == 3 and signalp_bool:
-        return 50
-    elif tmhelix_result > 3 and signalp_bool:
-        return 35
-    elif tmhelix_result == 0 and not signalp_bool:
-        return 20
-    elif tmhelix_result >= 1 and not signalp_bool:
-        return 5
+    if signalp_bool:
+        score_by_count = {0: 100, 1: 85, 2: 70, 3: 50}
+        return score_by_count.get(tmhelix_result, 35)
+
+    return 20 if tmhelix_result == 0 else 5
 
 
 def surface_normalization(surface_score):
@@ -388,12 +542,18 @@ def analyze_topology(sequence, window_size=19, threshold=1.6, min_gap=5):
 
     Returns:
         dict: Topology and surface-localization features.
+
+    Raises:
+        ValueError: If the sequence is empty or contains residues other
+                    than the 20 standard amino acids.
     """
 
-    seq_str = str(sequence)
+    seq_str = clean_sequence(sequence)
+    check_standard_residues(seq_str)
 
-    # Predict TM-like regions once
-    tm_positions = get_tm_helix_positions(seq_str, window_size, threshold, min_gap)
+    # Predict TM-like regions once.
+    # Sequences shorter than the window give None: treat as "no TM-like regions".
+    tm_positions = get_tm_helix_positions(seq_str, window_size, threshold, min_gap) or []
 
     # Calculate length of each merged region
     tm_lengths = []
@@ -412,10 +572,7 @@ def analyze_topology(sequence, window_size=19, threshold=1.6, min_gap=5):
     total_tm_length = sum(tm_lengths)
 
     # Fraction of sequence occupied by predicted hydrophobic regions
-    if len(seq_str) > 0:
-        tm_fraction = total_tm_length / len(seq_str)
-    else:
-        tm_fraction = 0
+    tm_fraction = total_tm_length / len(seq_str)
 
     # Calculate topology/accessibility score
     surface_score = calculate_surface_score(tm_count, signalp_bool)
@@ -461,63 +618,19 @@ def score_homology(sequence):
                Returns None if BLAST fails.
     """
 
-    temp_file = tempfile.NamedTemporaryFile(mode='w', suffix='.fasta', delete=False)
-    temp_file.write(f'>query\n{sequence}\n')
-    temp_file.close()
+    seq_str = clean_sequence(sequence)
 
-    temp_path = temp_file.name
+    if not seq_str:
+        print("Host similarity: empty sequence.")
+        return None
+
+    temp_path = _write_temp_fasta(seq_str)
 
     try:
 
-        blast_output = subprocess.run(
-            args=[
-                'blastp',
-                '-query', temp_path,
-                '-db', 'human_refseq',
-                '-outfmt', '5'
-            ],
-            cwd=str(HUMAN_DATABASE.parent),
-            text=True,
-            check=True,
-            capture_output=True
+        similarity_burden = _blast_best_hit_burden(
+            temp_path, "human_refseq", HUMAN_DATABASE.parent, len(seq_str)
         )
-
-        data = blast_output.stdout
-        xml_data = io.StringIO(data)
-        blast_record = NCBIXML.read(xml_data)
-        alignments = blast_record.alignments
-
-        # No human hits
-        if not alignments:
-            return 25
-
-        # Find significant hits
-        significant_hits = []
-
-        for alignment in alignments:
-
-            for hsp in alignment.hsps:
-
-                if hsp.expect <= 0.001:
-                    significant_hits.append((alignment, hsp))
-
-        # No significant human similarity detected
-        if not significant_hits:
-            return 25
-
-        # Select the strongest significant HSP
-        alignment, hsp = max(significant_hits, key=lambda x: getattr(x[1], "bits", 0))
-
-        # Calculate percent identity
-        percent_identity = hsp.identities / hsp.align_length
-
-        # Calculate query coverage
-        query_length = len(str(sequence))
-        query_coverage = hsp.align_length / query_length
-        query_coverage = min(1, query_coverage)
-
-        # Combine identity and coverage
-        similarity_burden = percent_identity * query_coverage
 
         # Higher similarity = lower score
         score = 25 * (1 - similarity_burden)
@@ -532,8 +645,13 @@ def score_homology(sequence):
         print("BLAST ERROR:", e.stderr)
         return None
 
+    except (FileNotFoundError, ValueError) as e:
+
+        print("BLAST could not be run or parsed:", e)
+        return None
+
     finally:
-        if os.path.exists(temp_path):
+        if temp_path.exists():
             os.remove(temp_path)
 
 
@@ -571,11 +689,13 @@ def conservation_score(sequence, strain_list):
     if not strain_list:
         return None
 
-    temp_file = tempfile.NamedTemporaryFile(mode='w', suffix='.fasta', delete=False)
-    temp_file.write(f'>query\n{sequence}\n')
-    temp_file.close()
+    seq_str = clean_sequence(sequence)
 
-    temp_path = temp_file.name
+    if not seq_str:
+        print("Conservation: empty sequence.")
+        return None
+
+    temp_path = _write_temp_fasta(seq_str)
     conservation_values = []
 
     try:
@@ -584,57 +704,9 @@ def conservation_score(sequence, strain_list):
 
             try:
 
-                blast_output = subprocess.run(
-                    args=[
-                        'blastp',
-                        '-query', temp_path,
-                        '-db', strain_db.name,
-                        '-outfmt', '5'
-                    ],
-                    cwd=str(STRAINS_DIR),
-                    text=True,
-                    check=True,
-                    capture_output=True
+                strain_conservation = _blast_best_hit_burden(
+                    temp_path, strain_db.name, STRAINS_DIR, len(seq_str)
                 )
-
-                data = blast_output.stdout
-                xml_data = io.StringIO(data)
-                blast_record = NCBIXML.read(xml_data)
-                alignments = blast_record.alignments
-
-                # No BLAST hit
-                if not alignments:
-                    conservation_values.append(0)
-                    continue
-
-                # Find significant hits
-                significant_hits = []
-
-                for alignment in alignments:
-
-                    for hsp in alignment.hsps:
-
-                        if hsp.expect <= 0.001:
-                            significant_hits.append((alignment, hsp))
-
-                # No significant hit in this strain
-                if not significant_hits:
-                    conservation_values.append(0)
-                    continue
-
-                # Select strongest significant HSP
-                alignment, hsp = max(significant_hits, key=lambda x: getattr(x[1], "bits", 0))
-
-                # Percent identity
-                percent_identity = hsp.identities / hsp.align_length
-
-                # Query coverage
-                query_length = len(str(sequence))
-                query_coverage = hsp.align_length / query_length
-                query_coverage = min(1, query_coverage)
-
-                # Conservation contribution for this strain
-                strain_conservation = percent_identity * query_coverage
 
                 conservation_values.append(strain_conservation)
 
@@ -643,6 +715,11 @@ def conservation_score(sequence, strain_list):
                 print(f"BLAST ERROR for {strain_db.name}:", e.stderr)
 
                 # Technical failure is not treated as biological non-conservation
+                conservation_values.append(None)
+
+            except (FileNotFoundError, ValueError) as e:
+
+                print(f"BLAST could not be run or parsed for {strain_db.name}:", e)
                 conservation_values.append(None)
 
         # Keep only strains for which BLAST completed successfully
@@ -663,7 +740,7 @@ def conservation_score(sequence, strain_list):
 
     finally:
 
-        if os.path.exists(temp_path):
+        if temp_path.exists():
             os.remove(temp_path)
 
 
@@ -710,7 +787,7 @@ def find_usable_region(sequence, cleavage_index, tm_positions):
     # Keep only valid TM coordinates
     valid_tm_positions = []
 
-    for start, end in tm_positions:
+    for start, end in (tm_positions or []):
 
         start = max(0, min(start, total_length - 1))
         end = max(0, min(end, total_length - 1))
@@ -836,7 +913,8 @@ def calculate_module5_from_module2(sequence, topology_result):
         dict: Usable-region coordinates, length, fraction, and score.
     """
 
-    seq_str = str(sequence)
+    # Same cleaning as Module 2 so that lengths and coordinates agree
+    seq_str = clean_sequence(sequence)
 
     cleavage_index = topology_result["cleavage_index"]
     tm_positions = topology_result["tm_positions"]
@@ -910,7 +988,7 @@ def calculate_acs(
         weights (dict, optional): Custom module weights.
 
     Returns:
-        float: ACS on a 0-100 scale.
+        float: ACS on a 0-100 scale, or None if any module score is missing.
     """
 
     # Initial model-design weights
@@ -932,12 +1010,18 @@ def calculate_acs(
         "usable_region": usable_region_score
     }
 
-    # A complete ACS requires all module scores
-    if any(value is None for value in values.values()):
+    # A complete ACS requires all module scores (None or NaN means missing)
+    if any(pd.isna(value) for value in values.values()):
         return None
 
+    # Custom weights must name all five modules
+    missing_weights = set(values) - set(weights)
+
+    if missing_weights:
+        raise ValueError(f"ACS weights are missing: {sorted(missing_weights)}")
+
     # Check weight total
-    weight_sum = sum(weights.values())
+    weight_sum = sum(weights[name] for name in values)
 
     if weight_sum <= 0:
         raise ValueError("ACS weights must have a positive sum.")
